@@ -12,7 +12,7 @@ A to-do check-in app that can automatically set timers and alarms for tasks base
 
 - **Online Use (Latest Version)**: [Click to Access](https://4mrcmj7he0jz9.doubao.link/app/app_17m2pnhe6xy)
 - **Offline Use (Older Versions)**: Download the HTML files from the repository and open them in your browser.
-- - **Jump via unified navigation page**: https://Joker1-23.github.io/
+- **Jump via unified navigation page**: https://Joker1-23.github.io/
 
 ## 维护和参与者 | Maintenance and Participants
 
