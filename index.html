@@ -357,23 +357,6 @@ function defaultState() {
     settings: { sound: true, vibrate: true, notify: false, autoStart: true, bgRing: true }, timer: null, manual: null, pausedTimers: []
   };
 }
-// 示例计划已下线：清理旧版本一键载入过的示例任务（仅执行一次）
-const DEMO_SIGS = new Set([
-  '英语单词 + 长难句|420|40', '数学强化课 + 刷题|480|90', '408 专业课（数据结构 / 计组）|580|90',
-  '政治网课 + 选择题|750|40', 'Java 基础（集合 / 并发）|840|90', 'Spring Boot 项目实战|950|90',
-  'LeetCode 算法刷题|1140|60', '八股文 + 面试题复盘|1230|60', '每日复盘 + 明日计划|1300|20'
-]);
-function cleanupDemo() {
-  if (state.demoCleaned) return;
-  state.demoCleaned = true;
-  const demoIds = state.tasks.filter(t => DEMO_SIGS.has(t.title + '|' + t.start + '|' + t.dur) && (t.days || []).length === 7).map(t => t.id);
-  if (!demoIds.length) return;
-  state.tasks = state.tasks.filter(t => !demoIds.includes(t.id));
-  for (const d in state.logs) { for (const id of demoIds) delete state.logs[d][id]; if (state.logs[d] && !Object.keys(state.logs[d]).length) delete state.logs[d]; }
-  if (state.timer && demoIds.includes(state.timer.taskId)) state.timer = null;
-  if (Array.isArray(state.pausedTimers)) state.pausedTimers = state.pausedTimers.filter(x => !demoIds.includes(x.taskId));
-  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { }
-}
 function load() {
   try {
     const raw = localStorage.getItem(KEY);
@@ -391,7 +374,6 @@ function load() {
   Object.keys(state.fired || {}).forEach(k => { if (!k.startsWith(ws)) delete state.fired[k]; });
   // 旧分类名迁移：就业→工作、考研→学习
   if (Array.isArray(state.tasks)) state.tasks.forEach(t => { if (t && CAT_ALIAS[t.cat]) t.cat = CAT_ALIAS[t.cat]; });
-  cleanupDemo();
 }
 let schedTimerId = 0;
 function save() {
@@ -2063,3 +2045,4 @@ if (state.ringing && Date.now() - (state.ringing.at || 0) < 15 * 60000) {
 </script>
 </body>
 </html>
+<!-- （注：内容由AI生成） -->
