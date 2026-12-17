@@ -201,6 +201,7 @@ input[type=time].inp{min-height:45px}
 .seg{display:flex;background:#e9ebf3;border-radius:12px;padding:3px;gap:3px}
 .seg button{flex:1;border:none;background:none;padding:8px 0;border-radius:9px;font-size:13px;color:#5c6278;cursor:pointer;font-weight:600;line-height:1.2}
 .seg button.on{background:#fff;color:var(--accent);font-weight:800;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+.repeat-seg button{font-size:12.5px;padding:8px 2px}
 /* ================= 导入 ================= */
 .drop{border:1.5px dashed #c7c0f5;background:#fff;border-radius:20px;padding:26px 16px;text-align:center;cursor:pointer;transition:.15s}
 .drop:active{background:#f6f4ff}
@@ -354,8 +355,26 @@ let state = null, view = 'today', editState = null, impState = null, armed = {},
 function defaultState() {
   return {
     v: 1, date: ymd(new Date()), tasks: [], logs: {}, fired: {},
-    settings: { sound: true, vibrate: true, notify: false, autoStart: true, bgRing: true }, timer: null, manual: null, pausedTimers: []
+    settings: { sound: true, vibrate: true, notify: false, autoStart: true, bgRing: true }, timer: null, manual: null, pausedTimers: [], pausedManuals: []
   };
+}
+// 示例计划已下线：清理旧版本一键载入过的示例任务（仅执行一次）
+const DEMO_SIGS = new Set([
+  '英语单词 + 长难句|420|40', '数学强化课 + 刷题|480|90', '408 专业课（数据结构 / 计组）|580|90',
+  '政治网课 + 选择题|750|40', 'Java 基础（集合 / 并发）|840|90', 'Spring Boot 项目实战|950|90',
+  'LeetCode 算法刷题|1140|60', '八股文 + 面试题复盘|1230|60', '每日复盘 + 明日计划|1300|20'
+]);
+function cleanupDemo() {
+  if (state.demoCleaned) return;
+  state.demoCleaned = true;
+  const demoIds = state.tasks.filter(t => DEMO_SIGS.has(t.title + '|' + t.start + '|' + t.dur) && (t.days || []).length === 7).map(t => t.id);
+  if (!demoIds.length) return;
+  state.tasks = state.tasks.filter(t => !demoIds.includes(t.id));
+  for (const d in state.logs) { for (const id of demoIds) delete state.logs[d][id]; if (state.logs[d] && !Object.keys(state.logs[d]).length) delete state.logs[d]; }
+  if (state.timer && demoIds.includes(state.timer.taskId)) state.timer = null;
+  if (Array.isArray(state.pausedTimers)) state.pausedTimers = state.pausedTimers.filter(x => !demoIds.includes(x.taskId));
+  if (Array.isArray(state.pausedManuals)) state.pausedManuals = state.pausedManuals.filter(x => !demoIds.includes(x.taskId));
+  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { }
 }
 function load() {
   try {
@@ -368,12 +387,17 @@ function load() {
   } catch (e) { }
   if (!state) state = defaultState();
   if (!Array.isArray(state.pausedTimers)) state.pausedTimers = [];
+  if (!Array.isArray(state.pausedManuals)) state.pausedManuals = [];
+  Object.values(state.logs || {}).forEach(day => Object.values(day || {}).forEach(L => {
+    if (L && L.done === undefined) L.done = true;
+  }));
   const today = ymd(new Date());
-  if (state.date !== today) { state.date = today; state.fired = {}; }
+  if (state.date !== today) { applyDayRollover(today); save(); }
   const ws = today.slice(0, 8);
   Object.keys(state.fired || {}).forEach(k => { if (!k.startsWith(ws)) delete state.fired[k]; });
   // 旧分类名迁移：就业→工作、考研→学习
   if (Array.isArray(state.tasks)) state.tasks.forEach(t => { if (t && CAT_ALIAS[t.cat]) t.cat = CAT_ALIAS[t.cat]; });
+  cleanupDemo();
 }
 let schedTimerId = 0;
 function save() {
@@ -531,7 +555,7 @@ function scheduledOn(ds) {
   const wd = new Date(ds + 'T00:00:00').getDay();
   return state.tasks.filter(t => t.on !== false && (t.date ? t.date === ds : (!t.days || t.days.includes(wd)))).length;
 }
-function isDone(d, id) { return !!(state.logs[d] && state.logs[d][id]); }
+function isDone(d, id) { const L = state.logs[d] && state.logs[d][id]; return !!(L && L.done === true); }
 // 新导入 / 手动新建的任务，如果今天的计划时间已经过去，就不再"补响"打扰
 function silencePast(tasks) {
   const d = state.date, base = startOfDayMs(), now = Date.now();
@@ -542,9 +566,14 @@ function silencePast(tasks) {
 }
 function markDone(id, sec) {
   const d = state.date; if (!state.logs[d]) state.logs[d] = {};
-  if (!state.logs[d][id]) state.logs[d][id] = { at: Date.now(), sec: sec || 0 };
+  const now = Date.now();
+  const L = state.logs[d][id] || { at: now, sec: sec || 0 };
+  L.done = true;
+  L.completedAt = now;
+  if (sec && !(L.sec > 0)) L.sec = sec;
+  state.logs[d][id] = L;
 }
-function hasLog(ds) { const l = state.logs[ds]; return !!(l && Object.keys(l).length); }
+function hasLog(ds) { const l = state.logs[ds]; return !!(l && Object.values(l).some(x => x && x.done === true)); }
 function streak() {
   let n = 0; const d = new Date();
   if (!hasLog(ymd(d))) d.setDate(d.getDate() - 1);
@@ -617,7 +646,7 @@ function updateKeepAlive() {
   const el = $('#keepAlive'); if (!el) return;
   initKeepAliveSrc();
   const pending = todayTasks().some(t => t.mode !== 'manual' && t.start != null && !isDone(state.date, t.id));
-  const need = !!state.settings.bgRing && ((state.timer && !state.timer.paused) || !!state.manual || pending || !!state.ringing) && (state.settings.sound || state.settings.vibrate || state.settings.notify);
+  const need = !!state.settings.bgRing && (((state.timer && !state.timer.paused) || (state.manual && !state.manual.paused)) || pending || !!state.ringing) && (state.settings.sound || state.settings.vibrate || state.settings.notify);
   if (need) {
     if (el.paused) {
       try { el.volume = 0.08; el.muted = false; } catch (e) { }
@@ -632,7 +661,7 @@ let wakeLock = null, wakeFailed = false;
 function updateWakeLock() {
   try {
     if (!('wakeLock' in navigator) || !navigator.wakeLock) return;
-    if (((state.timer && !state.timer.paused) || state.manual) && !document.hidden) {
+    if (((state.timer && !state.timer.paused) || (state.manual && !state.manual.paused)) && !document.hidden) {
       if (!wakeLock && !wakeFailed) navigator.wakeLock.request('screen').then(w => { wakeLock = w; w.addEventListener('release', () => { wakeLock = null; }); }).catch(() => { wakeFailed = true; });
     } else if (wakeLock) { wakeLock.release().catch(() => { }); wakeLock = null; }
   } catch (e) { }
@@ -730,7 +759,17 @@ function startTimer(id, opts) {
   const t = state.tasks.find(x => x.id === id); if (!t) return;
   if (t.mode === 'manual') { startManual(id); return; }
   if (isDone(state.date, id)) { toast('这项任务今天已经打卡啦'); return; }
-  if (state.manual && state.manual.taskId === id) { toast('该任务正在手动计时中，请先结束'); return; }
+  const activeManual = runningManual();
+  if (activeManual) {
+    const mt = state.tasks.find(x => x.id === activeManual.taskId);
+    toast('请先暂停或完成当前累计计时' + (mt ? '：' + mt.title : '')); return;
+  }
+  if (findManual(id)) { toast('该累计计时已暂停，请继续或完成打卡'); return; }
+  const activeTimer = runningTimer();
+  if (activeTimer && activeTimer.taskId !== id) {
+    const tt = state.tasks.find(x => x.id === activeTimer.taskId);
+    toast('请先暂停或完成当前倒计时' + (tt ? '：' + tt.title : '')); return;
+  }
   const existing = findTimer(id);
   if (existing) {
     if (existing.paused) resumeTimer(id);
@@ -746,43 +785,194 @@ function startTimer(id, opts) {
   removePausedTimer(id);
   save(); openFocus(id); render(); updateKeepAlive(); updateWakeLock(); scheduleBackground();
 }
-/* —— 手动开始 / 手动结束：正计时，同一天多次计时累加到 logs[d][id].sec，不响铃提醒 —— */
-function manualElapsed(m) { return m ? Math.max(0, Date.now() - m.startedAt) : 0; }
+/* —— 手动开始 / 暂停 / 完成：暂停只保存时长，完成打卡才写入 done —— */
+function manualElapsed(m) {
+  if (!m) return 0;
+  return (m.accMs || 0) + (!m.paused && m.startedAt ? Math.max(0, Date.now() - m.startedAt) : 0);
+}
+function runningTimer() { return state.timer && !state.timer.paused ? state.timer : null; }
+function runningManual() { return state.manual && !state.manual.paused ? state.manual : null; }
+function upsertPausedManual(m) {
+  if (!m) return;
+  if (!Array.isArray(state.pausedManuals)) state.pausedManuals = [];
+  const i = state.pausedManuals.findIndex(x => x.taskId === m.taskId);
+  if (i >= 0) state.pausedManuals[i] = m; else state.pausedManuals.push(m);
+}
+function removePausedManual(id) {
+  if (!Array.isArray(state.pausedManuals)) { state.pausedManuals = []; return; }
+  state.pausedManuals = state.pausedManuals.filter(x => x.taskId !== id);
+}
+function parkManual(m) {
+  if (!m) return;
+  if (!m.paused) { m.accMs = manualElapsed(m); m.paused = true; m.startedAt = null; m.pausedAt = Date.now(); }
+  upsertPausedManual(m);
+}
+function findManual(id) {
+  if (!id) return state.manual;
+  if (state.manual && state.manual.taskId === id) return state.manual;
+  return (state.pausedManuals || []).find(x => x.taskId === id) || null;
+}
+function removeManualEverywhere(id) {
+  if (state.manual && state.manual.taskId === id) state.manual = null;
+  removePausedManual(id);
+  if (focusManualId === id) focusManualId = null;
+}
+function appendManualDuration(dateStr, taskId, ms, extra) {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (!dateStr || !taskId || sec <= 0) return null;
+  if (!state.logs[dateStr]) state.logs[dateStr] = {};
+  const now = Date.now();
+  const old = state.logs[dateStr][taskId] || { at: now, sec: 0, count: 0, sessions: [] };
+  old.sec = (old.sec || 0) + sec;
+  old.count = (old.count || 0) + 1;
+  if (!Array.isArray(old.sessions)) old.sessions = [];
+  old.sessions.push(Object.assign({ s: now - ms, e: now, sec: sec }, extra || {}));
+  old.at = now;
+  old.lastSec = sec;
+  state.logs[dateStr][taskId] = old;
+  return old;
+}
+function appendManualSession(dateStr, taskId, startedAt, endedAt) {
+  return appendManualDuration(dateStr, taskId, Math.max(0, endedAt - startedAt), { s: startedAt, e: endedAt, rollover: true });
+}
+function applyDayRollover(today) {
+  const oldDate = state.date;
+  if (oldDate && oldDate !== today) {
+    const settleManual = (m) => {
+      if (!m) return;
+      let ms = manualElapsed(m);
+      if (!m.paused && m.startedAt) {
+        const dayStart = new Date(oldDate + 'T00:00:00').getTime();
+        const boundary = dayStart + 86400000;
+        const startAt = Math.max(m.startedAt, dayStart);
+        ms = (m.accMs || 0) + Math.max(0, Math.min(Date.now(), boundary) - startAt);
+      }
+      appendManualDuration(oldDate, m.taskId, ms, { rollover: true, paused: !!m.paused });
+    };
+    if (state.manual) settleManual(state.manual);
+    (state.pausedManuals || []).forEach(settleManual);
+    state.manual = null;
+    state.pausedManuals = [];
+    focusManualId = null;
+    if (focusMode === 'manual') focusMode = null;
+    if (state.timer && state.timer.paused) {
+      cancelBGSound('timer');
+      state.timer = null;
+      if (focusMode === 'timer') { focusTimerId = null; focusMode = null; }
+    }
+    (state.pausedTimers || []).forEach(tm => cancelBGSound('end|' + tm.taskId));
+    state.pausedTimers = [];
+    if ($('#focus') && $('#focus').classList.contains('show') && !state.manual && !(state.timer && !state.timer.paused)) {
+      $('#focus').classList.remove('show');
+    }
+  }
+  state.date = today;
+  state.fired = {};
+}
 function startManual(id) {
   const t = state.tasks.find(x => x.id === id); if (!t) return;
-  if (state.manual) {
-    if (state.manual.taskId === id) { toast('该任务正在计时中'); return; }
-    const mt = state.tasks.find(x => x.id === state.manual.taskId);
-    toast('请先结束当前手动计时' + (mt ? '：' + mt.title : '')); return;
+  const activeTimer = runningTimer();
+  if (activeTimer) {
+    const tt = state.tasks.find(x => x.id === activeTimer.taskId);
+    toast('请先暂停或完成当前倒计时' + (tt ? '：' + tt.title : '')); return;
   }
+  const existing = findManual(id);
+  if (existing) {
+    if (existing.paused) resumeManual(id);
+    else openManualFocus(id);
+    return;
+  }
+  const activeManual = runningManual();
+  if (activeManual) {
+    const mt = state.tasks.find(x => x.id === activeManual.taskId);
+    toast('请先暂停或完成当前累计计时' + (mt ? '：' + mt.title : '')); return;
+  }
+  if (state.manual && state.manual.taskId !== id) parkManual(state.manual);
   if (findTimer(id)) { toast('该任务正在倒计时中，可在顶部横幅继续'); return; }
-  state.manual = { taskId: id, startedAt: Date.now() };
+  const now = Date.now();
+  state.manual = { taskId: id, firstStartedAt: now, startedAt: now, accMs: 0, paused: false };
+  removePausedManual(id);
   save(); render(); updateKeepAlive(); updateWakeLock();
   openManualFocus(id);
   toast('▶ 开始计时：' + t.title);
 }
-function stopManual(id) {
-  const m = state.manual && (!id || state.manual.taskId === id) ? state.manual : null; if (!m) return;
+function pauseManual(id) {
+  let m = findManual(id || focusManualId); if (!m || m.paused) return;
+  m.accMs = manualElapsed(m);
+  m.paused = true;
+  m.startedAt = null;
+  m.pausedAt = Date.now();
+  if (state.manual && state.manual.taskId === m.taskId) state.manual = m;
+  upsertPausedManual(m);
+  focusManualId = m.taskId;
+  save(); updateFocus(); render(); updateKeepAlive(); updateWakeLock();
+  toast('已暂停并保存计时进度', 'ok', 2400);
+}
+function resumeManual(id) {
+  let m = findManual(id || focusManualId); if (!m || !m.paused) return;
+  const active = runningManual();
+  if (active && active.taskId !== m.taskId) {
+    const mt = state.tasks.find(x => x.id === active.taskId);
+    toast('请先暂停或完成当前累计计时' + (mt ? '：' + mt.title : '')); return;
+  }
+  removePausedManual(m.taskId);
+  m.paused = false;
+  m.startedAt = Date.now();
+  m.pausedAt = null;
+  state.manual = m;
+  focusMode = 'manual'; focusManualId = m.taskId;
+  save(); updateFocus(); render(); updateKeepAlive(); updateWakeLock();
+}
+function finishManual(id) {
+  const m = findManual(id || focusManualId); if (!m) return;
   const t = state.tasks.find(x => x.id === m.taskId);
-  const now = Date.now(), sec = Math.max(1, Math.round((now - m.startedAt) / 1000));
-  const d = state.date; if (!state.logs[d]) state.logs[d] = {};
-  const old = state.logs[d][m.taskId];
-  const L = old && Array.isArray(old.sessions) ? old : Object.assign({ sec: 0, count: 0, sessions: [] }, old || {});
-  if (!Array.isArray(L.sessions)) L.sessions = [];
-  L.sec = (L.sec || 0) + sec;
-  L.count = (L.count || 0) + 1;
-  L.sessions.push({ s: m.startedAt, e: now, sec: sec });
-  L.at = now; L.lastSec = sec;
-  state.logs[d][m.taskId] = L;
-  state.manual = null;
+  const ms = manualElapsed(m);
+  const d = state.date;
+  let L = state.logs[d] && state.logs[d][m.taskId];
+  if (ms > 0) {
+    L = appendManualDuration(d, m.taskId, ms, {
+      s: m.firstStartedAt || m.startedAt || (Date.now() - ms),
+      e: Date.now(),
+      completed: true
+    });
+  }
+  if (!L) {
+    if (!state.logs[d]) state.logs[d] = {};
+    L = state.logs[d][m.taskId] || { at: Date.now(), sec: 0, count: 0, sessions: [] };
+    state.logs[d][m.taskId] = L;
+  }
+  L.done = true;
+  L.completedAt = Date.now();
+  if (state.manual && state.manual.taskId === m.taskId) state.manual = null;
+  removePausedManual(m.taskId);
   focusMode = null;
   focusManualId = null;
   $('#focus').classList.remove('show');
   save(); render(); updateKeepAlive(); updateWakeLock();
-  toast('⏹ 已结束：' + (t ? t.title : '') + ' · 本次 ' + clockText(sec * 1000) + '，今日累计 ' + clockText(L.sec * 1000), 'ok', 3400);
+  const sec = Math.max(1, Math.round(ms / 1000));
+  toast('🎉 已完成打卡：' + (t ? t.title : '') + '（累计 ' + clockText((L ? L.sec : sec) * 1000) + '）', 'ok', 3200);
+  chime('ok');
+}
+function archiveManualProgress(id) {
+  const m = findManual(id); if (!m) return;
+  const ms = manualElapsed(m);
+  if (ms > 0) appendManualDuration(state.date, m.taskId, ms, { paused: !!m.paused });
+  if (state.manual && state.manual.taskId === m.taskId) state.manual = null;
+  removePausedManual(m.taskId);
+  if (focusManualId === m.taskId) { focusManualId = null; $('#focus').classList.remove('show'); }
 }
 function resumeTimer(id) {
   const tm = findTimer(id); if (!tm || !tm.paused) return;
+  const activeManual = runningManual();
+  if (activeManual) {
+    const mt = state.tasks.find(x => x.id === activeManual.taskId);
+    toast('请先暂停或完成当前累计计时' + (mt ? '：' + mt.title : '')); return;
+  }
+  const activeTimer = runningTimer();
+  if (activeTimer && activeTimer.taskId !== id) {
+    const tt = state.tasks.find(x => x.id === activeTimer.taskId);
+    toast('请先暂停或完成当前倒计时' + (tt ? '：' + tt.title : '')); return;
+  }
   if (state.timer && state.timer.taskId !== id) parkTimer(state.timer);
   removePausedTimer(id);
   tm.paused = false;
@@ -799,27 +989,28 @@ function openFocus(id) {
   $('#focus').classList.add('show'); updateFocus();
 }
 function openManualFocus(id) {
-  const mid = id || focusManualId || (state.manual && state.manual.taskId);
-  if (!state.manual || state.manual.taskId !== mid) return;
-  focusMode = 'manual'; focusManualId = mid;
+  const mid = id || focusManualId || (state.manual && state.manual.taskId) || ((state.pausedManuals || [])[0] && state.pausedManuals[0].taskId);
+  const m = findManual(mid);
+  if (!m) return;
+  focusMode = 'manual'; focusManualId = m.taskId;
   $('#focus').classList.add('show'); updateFocus();
 }
 function setFocusButtons(mode) {
   const pause = $('#fPause'), finish = $('#fFinishBtn'), give = $('#fGiveBtn'), tip = $('#fTip');
   if (mode === 'manual') {
-    pause.textContent = '■ 结束并保存'; pause.dataset.act = 'stopManual';
-    finish.textContent = '收起页面'; finish.dataset.act = 'focusMin'; finish.style.display = '';
-    give.style.display = 'none';
-    tip.textContent = '结束后自动累加今日时长 · 不响铃提醒，可收起后继续其他操作';
+    pause.dataset.act = 'manualPause';
+    finish.textContent = '完成打卡'; finish.dataset.act = 'manualFinish'; finish.style.display = '';
+    give.textContent = '收起页面'; give.dataset.act = 'focusMin'; give.style.display = '';
+    tip.textContent = '暂停只保存当前计时；点击「完成打卡」后，任务才会标记为已打卡';
   } else {
     pause.dataset.act = 'tPause';
     finish.textContent = '提前完成打卡'; finish.dataset.act = 'tFinish'; finish.style.display = '';
-    give.style.display = '';
+    give.textContent = '放弃本次计时'; give.dataset.act = 'tGiveUp'; give.style.display = '';
     tip.textContent = '到点会响铃提醒并自动打卡 · 可收起后继续其他操作';
   }
 }
 function updateManualFocus() {
-  const m = state.manual && (!focusManualId || state.manual.taskId === focusManualId) ? state.manual : null;
+  const m = findManual(focusManualId) || state.manual || (state.pausedManuals || [])[0];
   const t = m && state.tasks.find(x => x.id === m.taskId), f = $('#focus');
   if (!m || !t) {
     if (focusTimerId && findTimer(focusTimerId)) { focusMode = 'timer'; updateFocus(); return; }
@@ -828,24 +1019,31 @@ function updateManualFocus() {
   focusManualId = m.taskId;
   const elapsed = manualElapsed(m);
   const old = state.logs[state.date] && state.logs[state.date][m.taskId];
-  const baseSec = old && (old.count || Array.isArray(old.sessions)) ? (old.sec || 0) : 0;
+  const baseSec = old && (old.sec || 0) ? old.sec : 0;
   setFocusButtons('manual');
   $('#fPause').dataset.id = m.taskId;
+  $('#fFinishBtn').dataset.id = m.taskId;
+  $('#fGiveBtn').dataset.id = m.taskId;
   $('#fArc').setAttribute('stroke-dashoffset', '0');
   $('#fTime').textContent = clockText(elapsed);
-  $('#fState').textContent = '手动计时中 · 结束后自动保存';
+  $('#fState').textContent = m.paused ? '已暂停 · 进度已保存' : '手动计时中 · 可暂停后切换任务';
+  $('#fPause').textContent = m.paused ? '继续计时' : '暂停并保存';
   $('#fTitle').textContent = t.title;
   const fc = $('#fCat'); fc.textContent = t.cat; fc.className = 'focus-cat ' + catClass(t.cat);
   $('#fTotal').textContent = '本次 ' + clockText(elapsed) + ' · 今日累计 ' + clockText(baseSec * 1000 + elapsed);
 }
 function updateFocus() {
   const f = $('#focus');
-  if (focusMode === 'manual' && state.manual && (!focusManualId || state.manual.taskId === focusManualId)) { updateManualFocus(); return; }
+  if (focusMode === 'manual') {
+    const fm = findManual(focusManualId) || state.manual || (state.pausedManuals || [])[0];
+    if (fm) { updateManualFocus(); return; }
+  }
   let tm = findTimer(focusTimerId);
   if (!tm) tm = state.timer || (state.pausedTimers || [])[0] || null;
   const t = tm && state.tasks.find(x => x.id === tm.taskId);
   if (!tm || !t) {
-    if (state.manual) { focusMode = 'manual'; updateManualFocus(); return; }
+    const fm = state.manual || (state.pausedManuals || [])[0];
+    if (fm) { focusMode = 'manual'; focusManualId = fm.taskId; updateManualFocus(); return; }
     focusTimerId = null;
     f.classList.remove('show'); return;
   }
@@ -920,8 +1118,15 @@ function finishTimer() {
 function toggleDone(id) {
   const d = state.date, t = state.tasks.find(x => x.id === id); if (!t) return;
   if (isDone(d, id)) {
-    delete state.logs[d][id]; if (!Object.keys(state.logs[d]).length) delete state.logs[d];
-    save(); render(); toast('已取消打卡'); return;
+    if (state.logs[d] && state.logs[d][id]) {
+      state.logs[d][id].done = false;
+      delete state.logs[d][id].completedAt;
+    }
+    save(); render(); toast('已取消打卡，计时记录仍保留'); return;
+  }
+  if (!isDone(d, id) && t.mode === 'manual' && findManual(id)) {
+    finishManual(id);
+    return;
   }
   if (findTimer(id)) { removeTimerEverywhere(id); if (focusTimerId === id) $('#focus').classList.remove('show'); }
   markDone(id, 0); save(); render(); chime('ok'); toast('✅ 已打卡：' + t.title, 'ok');
@@ -944,7 +1149,7 @@ function checkSchedule() {
       state.fired[d + '|start|' + t.id] = 1; cancelBGSound('start|' + t.id); cancelBGSound('rem|' + t.id); save();
       const late = now - startMs;
       let autoStarted = false;
-      if (state.settings.autoStart && !state.timer && late < 10 * 60000) {
+      if (state.settings.autoStart && !runningTimer() && !runningManual() && late < 10 * 60000) {
         startTimer(t.id, { auto: true, endsAt: startMs + t.dur * 60000 });
         autoStarted = state.timer && state.timer.taskId === t.id;
       }
@@ -966,7 +1171,14 @@ let upkeepAt = 0;
 function tick() {
   try {
     const today = ymd(new Date());
-    if (today !== state.date) { state.date = today; state.fired = {}; save(); if (view !== 'me') render(); }
+    if (today !== state.date) {
+      applyDayRollover(today);
+      save();
+      render();
+      updateKeepAlive();
+      updateWakeLock();
+      scheduleBackground();
+    }
     if (state.timer && !state.timer.paused && timerRemain() <= 0) finishTimer();
     checkSchedule();
     if (!document.hidden && silentMissed.length) {
@@ -981,12 +1193,16 @@ function tick() {
 /* ================= 状态文案 ================= */
 function statusInfo(t) {
   const d = state.date;
-  const manualActive = state.manual && state.manual.taskId === t.id;
-  if (manualActive) return { text: '手动计时中 ' + clockText(manualElapsed(state.manual)), cls: 'st-run' };
+  const activeManual = findManual(t.id);
+  if (activeManual) {
+    return activeManual.paused
+      ? { text: '已暂停 · 累计 ' + clockText(manualElapsed(activeManual)), cls: 'st-run' }
+      : { text: '手动计时中 ' + clockText(manualElapsed(activeManual)), cls: 'st-run' };
+  }
   if (t.mode === 'manual') {
-    if (state.manual && state.manual.taskId === t.id) return { text: '计时中 ' + clockText(manualElapsed(state.manual)), cls: 'st-run' };
     const L = state.logs[d] && state.logs[d][t.id];
-    if (L) return { text: '已完成 · 今日累计 ' + clockText((L.sec || 0) * 1000) + ((L.count || 0) > 1 ? ' · ' + L.count + ' 次' : ''), cls: 'st-done' };
+    if (isDone(d, t.id)) return { text: '已完成打卡 · 今日累计 ' + clockText((L && L.sec || 0) * 1000), cls: 'st-done' };
+    if (L && L.sec > 0) return { text: '已保存计时 ' + clockText((L.sec || 0) * 1000) + ' · 未打卡', cls: 'st-idle' };
     return { text: '未开始 · 点 ▶ 开始计时', cls: 'st-idle' };
   }
   if (isDone(d, t.id)) {
@@ -1019,13 +1235,14 @@ function tickUI() {
     el.textContent = tm ? clockText(timerRemain(tm)) : '';
   });
   document.querySelectorAll('[data-manual-cd]').forEach(el => {
-    el.textContent = state.manual && (!el.dataset.id || state.manual.taskId === el.dataset.id) ? clockText(manualElapsed(state.manual)) : '';
+    const m = findManual(el.dataset.id);
+    el.textContent = m ? clockText(manualElapsed(m)) : '';
   });
   const f = $('#focus');
   if (f && f.classList.contains('show')) updateFocus();
-  const run = state.timer && !state.timer.paused ? state.tasks.find(x => x.id === state.timer.taskId) : null;
-  const pausedCount = (state.pausedTimers || []).length + (state.timer && state.timer.paused ? 1 : 0);
-  const mrun = state.manual ? state.tasks.find(x => x.id === state.manual.taskId) : null;
+  const run = runningTimer() ? state.tasks.find(x => x.id === state.timer.taskId) : null;
+  const pausedCount = (state.pausedTimers || []).length + (state.timer && state.timer.paused ? 1 : 0) + (state.pausedManuals || []).length + (state.manual && state.manual.paused ? 1 : 0);
+  const mrun = runningManual() ? state.tasks.find(x => x.id === state.manual.taskId) : null;
   const wantTitle = state.ringing ? '⏰ 响铃中 — 每日打卡' : run ? clockText(timerRemain()) + ' · ' + run.title + ' — 每日打卡' : mrun ? clockText(manualElapsed(state.manual)) + ' · ' + mrun.title + (pausedCount ? '（另有暂停计时）' : '') + ' — 每日打卡' : '每日打卡 · 待办计时';
   if (document.title !== wantTitle) document.title = wantTitle;
 }
@@ -1072,14 +1289,22 @@ function greet() {
 }
 function runbarHTML() {
   const bars = [];
-  if (state.manual) {
-    const mt = state.tasks.find(x => x.id === state.manual.taskId);
-    if (mt) bars.push('<div class="runbar" data-act="openManualFocus" data-id="' + mt.id + '" role="button">' +
+  const pushManualBar = (m) => {
+    if (!m) return;
+    const mt = state.tasks.find(x => x.id === m.taskId); if (!mt) return;
+    bars.push('<div class="runbar' + (m.paused ? ' paused-runbar' : '') + '" data-act="openManualFocus" data-id="' + mt.id + '" role="button">' +
       '<span class="dot" style="background:' + catColor(mt.cat) + '"></span>' +
-      '<div class="t"><span class="tt">' + esc(mt.title) + '</span><span class="ts">手动计时中 · 点击展开，右侧结束</span></div>' +
-      '<span class="cd" data-manual-cd data-id="' + mt.id + '">' + clockText(manualElapsed(state.manual)) + '</span>' +
-      '<button class="mstop" data-act="stopManual" data-id="' + mt.id + '" type="button">■ 结束</button></div>');
-  }
+      '<div class="t"><span class="tt">' + esc(mt.title) + '</span><span class="ts">' +
+        (m.paused ? '已暂停并保存 · 点击展开继续或完成打卡' : '手动计时中 · 点击展开，可暂停或完成打卡') +
+      '</span></div>' +
+      '<span class="cd" data-manual-cd data-id="' + mt.id + '">' + clockText(manualElapsed(m)) + '</span>' +
+      '<button class="mstop" data-act="' + (m.paused ? 'resumeManual' : 'pauseManual') + '" data-id="' + mt.id + '" type="button">' +
+        (m.paused ? '▶ 继续' : '⏸ 暂停') + '</button></div>');
+  };
+  pushManualBar(state.manual);
+  (state.pausedManuals || []).forEach(m => {
+    if (!state.manual || state.manual.taskId !== m.taskId) pushManualBar(m);
+  });
   const timerBars = [];
   const pushTimerBar = (tm, displaced) => {
     if (!tm) return;
@@ -1101,19 +1326,25 @@ function runbarHTML() {
 }
 function taskCardHTML(t) {
   const d = state.date, done = isDone(d, t.id), manual = t.mode === 'manual';
-  const mActive = !!(state.manual && state.manual.taskId === t.id);
+  const mActive = !!findManual(t.id);
   const running = !!findTimer(t.id) || mActive;
   const si = statusInfo(t);
   if (manual) {
-    const active = state.manual && state.manual.taskId === t.id;
-    return '<div class="task ' + (done && !manual ? 'done ' : '') + (running ? 'run' : '') + '" data-act="edit" data-id="' + t.id + '">' +
+    const m = findManual(t.id);
+    const active = m && !m.paused;
+    const paused = !!(m && m.paused);
+    const hasTime = !!(state.logs[d] && state.logs[d][t.id] && state.logs[d][t.id].sec > 0);
+    const btnAct = active ? 'pauseManual' : paused ? 'resumeManual' : 'startManual';
+    const btnText = active ? '⏸ 暂停' : paused ? '▶ 继续' : (done || hasTime ? '▶ 继续' : '▶ 开始');
+    return '<div class="task ' + (done ? 'done ' : '') + (running ? 'run' : '') + '" data-act="edit" data-id="' + t.id + '">' +
       '<span class="bar" style="background:' + catColor(t.cat) + '"></span>' +
       '<div class="main">' +
         '<div class="row1"><span class="tt">' + esc(t.title) + '</span><span class="tag ' + catClass(t.cat) + '">' + esc(t.cat) + '</span></div>' +
-        '<div class="meta"><span>🕘 手动开始 / 结束</span><span>·</span><span>累计计时</span></div>' +
+        '<div class="meta"><span>🕘 累计计时</span><span>·</span><span>暂停保存 / 完成打卡</span></div>' +
         '<div class="meta"><span class="st ' + si.cls + '" data-cd="' + t.id + '">' + si.text + '</span></div>' +
       '</div>' +
-      '<button class="mbtn ' + (active ? 'stop' : '') + '" data-act="' + (active ? 'stopManual' : 'startManual') + '" data-id="' + t.id + '" type="button">' + (active ? '■ 结束' : (done ? '▶ 继续' : '▶ 开始')) + '</button>' +
+      '<button class="mbtn ' + (active ? 'stop' : '') + '" data-act="' + btnAct + '" data-id="' + t.id + '" type="button">' + btnText + '</button>' +
+      '<button class="check ' + (done ? 'on' : '') + '" data-act="toggle" data-id="' + t.id + '" type="button" title="' + (done ? '取消打卡' : '直接打卡') + '">' + ICON.check + '</button>' +
       '</div>';
   }
   const timeTxt = t.start != null ? hm(t.start) + '–' + hm(t.start + t.dur) : '未设时间';
@@ -1177,7 +1408,9 @@ function planHTML() {
     return html;
   }
   html += ts.map(t => {
-    const daysHtml = dayOrder.map(d => '<i class="' + ((t.days || []).includes(d) ? 'on' : '') + '">' + dayName[d] + '</i>').join('');
+    const repeatHtml = t.date
+      ? '<span class="pill">📌 ' + (t.date === state.date ? '仅今日' : (() => { const [, m, d] = t.date.split('-').map(Number); return m + '月' + d + '日'; })()) + '</span>'
+      : '<span class="days-dots">' + dayOrder.map(d => '<i class="' + ((t.days || []).includes(d) ? 'on' : '') + '">' + dayName[d] + '</i>').join('') + '</span>';
     const armKey = 'q_' + t.id;
     return '<div class="ptask ' + (t.on === false ? 'off' : '') + '" data-act="edit" data-id="' + t.id + '">' +
       '<div class="top"><span class="dot" style="background:' + catColor(t.cat) + '"></span><span class="tt">' + esc(t.title) + '</span><span class="tag ' + catClass(t.cat) + '">' + esc(t.cat) + '</span>' +
@@ -1190,7 +1423,7 @@ function planHTML() {
             '<span class="pill">⏱ ' + t.dur + ' 分钟</span>' +
             '<span class="pill">🔔 ' + ((t.remind || 0) > 0 ? '提前 ' + t.remind + ' 分钟' : '准点提醒') + '</span>' +
             '<span class="pill">' + (t.auto === false ? '手动开始倒计时' : '自动计时') + '</span>') +
-        '<span class="days-dots">' + daysHtml + '</span>' +
+        repeatHtml +
       '</div></div>';
   }).join('');
   return html;
@@ -1270,8 +1503,8 @@ function meHTML() {
     '<div class="li btnrow" data-act="clearAll"><span class="ic red">🗑️</span><div class="tx"><b>' + (armed.clearAll ? '再点一次确认全部清空' : '清空全部数据') + '</b><small>删除所有任务、记录和设置，恢复初始状态</small></div><span class="arrow">›</span></div>' +
     '</div>';
   html += '<div class="tips"><b>使用小贴士</b>' +
-    '<p style="color:#5b5bd6;font-weight:800">当前版本：1.2.2</p>' +
-    '<p style="color:#5b5bd6;font-weight:700">创作者：Joker1-23、DeepSeek V4.1 Flash 0.03x、豆包2.2 Turbo 0.05x</p>' +
+    '<p style="color:#5b5bd6;font-weight:800">当前版本：1.2.3</p>' +
+    '<p style="color:#5b5bd6;font-weight:700">创作者：Joker1-23、DeepSeek V4.1 Flash 0.03x、Doubao2.2 Turbo 0.05x</p>' +
     '<p>1. 把本页面「添加到主屏幕」：iPhone 用 Safari 打开 → 分享 → 添加到主屏幕；安卓用 Chrome / 手机浏览器菜单 → 添加到主屏幕，用起来更像一个 App。</p>' +
     '<p>2. 后台响铃：开启「后台响铃保活」后，页面会循环播放一段极低频、几乎听不见的保活音频（下拉通知栏/锁屏上可能出现一条「每日打卡 · 后台响铃保活中」的媒体卡片，属正常现象），并把接下来每个任务的「提前提醒、到点开始、计时结束」提前写入音频时钟——切到后台或锁屏时，到点由音频线程直接响铃、震动，不依赖 JS 定时器。回到页面若还在响，会看到全屏响铃页，点「停止响铃」即停。浏览器被彻底关闭或被系统清理后无法响；安卓建议在系统设置里给浏览器开「自启动 / 允许后台运行」、关闭电池优化。</p>' +
     '<p>3. 手机自带浏览器/内置浏览器大多禁用了网页通知（系统横幅），这是浏览器限制，不是开关坏了；后台提醒以上面的「后台响铃保活」为准。首次使用请先点一下页面任意位置，解锁声音播放权限。</p>' +
@@ -1300,8 +1533,8 @@ function closeSheet() {
 function openEditor(id) {
   const t = id ? state.tasks.find(x => x.id === id) : null;
   if (id && !t) return;
-  editState = t ? Object.assign({}, t, { days: [...(t.days || [0, 1, 2, 3, 4, 5, 6])], mode: t.mode || 'timed' })
-    : { id: null, title: '', cat: '学习', start: null, dur: 30, days: [0, 1, 2, 3, 4, 5, 6], remind: 5, auto: true, mode: 'timed', note: '' };
+  editState = t ? Object.assign({}, t, { days: [...(t.days || [0, 1, 2, 3, 4, 5, 6])], mode: t.mode || 'timed', date: t.date || null })
+    : { id: null, title: '', cat: '学习', start: null, dur: 30, days: [0, 1, 2, 3, 4, 5, 6], remind: 5, auto: true, mode: 'timed', date: null, note: '' };
   openSheet(editorHTML());
 }
 function editorHTML() {
@@ -1309,7 +1542,9 @@ function editorHTML() {
   const allDays = [0, 1, 2, 3, 4, 5, 6];
   const isAll = allDays.every(d => e.days.includes(d));
   const isWork = e.days.length === 5 && [1, 2, 3, 4, 5].every(d => e.days.includes(d));
-  const rep = isAll ? 'daily' : isWork ? 'work' : 'custom';
+  const isOnce = !!e.date;
+  const rep = isOnce ? 'once' : isAll ? 'daily' : isWork ? 'work' : 'custom';
+  const onceLabel = e.date ? (e.date === state.date ? '仅今日' : (() => { const [, m, d] = e.date.split('-').map(Number); return m + '月' + d + '日'; })()) : '仅今日';
   let html = '<div class="sheet-hd"><h3>' + (isNew ? '新建打卡任务' : '编辑打卡任务') + '</h3><button class="xbtn" data-act="closeSheet" type="button">✕</button></div><div class="sheet-bd">';
   html += '<div class="field"><label>任务名称</label><input class="inp" data-ebind="title" value="' + esc(e.title) + '" placeholder="例如：Spring Boot 项目实战" maxlength="60"></div>';
   const isManual = e.mode === 'manual';
@@ -1324,11 +1559,16 @@ function editorHTML() {
     html += '<div class="field" style="margin-top:-4px"><div class="chips">' + [25, 45, 60, 90].map(n => '<button class="chip ' + (e.dur === n ? 'on' : '') + '" data-act="durPick" data-v="' + n + '" type="button">' + n + ' 分钟</button>').join('') + '</div><div class="hint">开始时间留空 = 不参与自动计时，只能手动点 ▶ 开始</div></div>';
     html += '<div class="field"><label>提醒</label><div class="chips">' + [[0, '准点提醒'], [5, '提前 5 分钟'], [10, '提前 10 分钟'], [15, '提前 15 分钟']].map(a => '<button class="chip ' + ((+e.remind === a[0]) ? 'on' : '') + '" data-act="remindPick" data-v="' + a[0] + '" type="button">' + a[1] + '</button>').join('') + '</div></div>';
   }
-  html += '<div class="field"><label>重复</label><div class="seg">' +
+  html += '<div class="field"><label>重复</label><div class="seg repeat-seg">' +
     '<button class="' + (rep === 'daily' ? 'on' : '') + '" data-act="repeatPick" data-v="daily" type="button">每天</button>' +
     '<button class="' + (rep === 'work' ? 'on' : '') + '" data-act="repeatPick" data-v="work" type="button">工作日</button>' +
-    '<button class="' + (rep === 'custom' ? 'on' : '') + '" data-act="repeatPick" data-v="custom" type="button">自定义</button></div></div>';
-  html += '<div class="field"><div class="chips" style="gap:8px">' + dayOrder.map(d => '<button class="chip day ' + (e.days.includes(d) ? 'on' : '') + '" data-act="dayPick" data-v="' + d + '" type="button">' + dayName[d] + '</button>').join('') + '</div></div>';
+    '<button class="' + (rep === 'custom' ? 'on' : '') + '" data-act="repeatPick" data-v="custom" type="button">自定义</button>' +
+    '<button class="' + (rep === 'once' ? 'on' : '') + '" data-act="repeatPick" data-v="once" type="button">仅今日</button></div></div>';
+  if (isOnce) {
+    html += '<div class="field"><div class="hint">仅在 ' + esc(e.date === state.date ? '今天' : onceLabel) + ' 的今日页显示，跨天后自动不再出现在待办中。</div></div>';
+  } else {
+    html += '<div class="field"><div class="chips" style="gap:8px">' + dayOrder.map(d => '<button class="chip day ' + (e.days.includes(d) ? 'on' : '') + '" data-act="dayPick" data-v="' + d + '" type="button">' + dayName[d] + '</button>').join('') + '</div></div>';
+  }
   if (!isManual) {
     html += '<div class="field"><div class="li" style="padding:11px 12px;background:#fff;border-radius:14px;border:1.5px solid #e3e5ef"><div class="tx"><b>到点自动开始计时</b><small>时间一到自动启动倒计时</small></div><label class="sw"><input type="checkbox" data-ebind="auto" ' + (e.auto !== false ? 'checked' : '') + '><span></span></label></div></div>';
   }
@@ -1342,14 +1582,17 @@ function saveTaskFromEditor() {
   const e = editState; if (!e) return;
   const title = (e.title || '').trim();
   if (!title) { toast('请先填写任务名称'); return; }
-  if (!e.days || !e.days.length) { toast('请至少选择一天'); return; }
+  const isOnce = !!e.date;
+  if (!isOnce && (!e.days || !e.days.length)) { toast('请至少选择一天'); return; }
   const isManual = e.mode === 'manual';
+  const days = isOnce ? [] : [...e.days].sort();
+  const date = isOnce ? e.date : null;
   const dur = isManual ? Math.max(0, Math.round(+e.dur || 0)) : Math.max(1, Math.min(600, Math.round(+e.dur || 30)));
   const data = isManual
-    ? { title, cat: e.cat, mode: 'manual', start: null, dur: dur, days: [...e.days].sort(), remind: 0, auto: false, note: (e.note || '').trim() }
-    : { title, cat: e.cat, mode: 'timed', start: e.start, dur, days: [...e.days].sort(), remind: Math.max(0, +e.remind || 0), auto: e.auto !== false, note: (e.note || '').trim() };
+    ? { title, cat: e.cat, mode: 'manual', start: null, dur: dur, days, date, remind: 0, auto: false, note: (e.note || '').trim() }
+    : { title, cat: e.cat, mode: 'timed', start: e.start, dur, days, date, remind: Math.max(0, +e.remind || 0), auto: e.auto !== false, note: (e.note || '').trim() };
   if (e.id) {
-    if (state.manual && state.manual.taskId === e.id && isManual !== true) stopManual(e.id);
+    if (findManual(e.id) && isManual !== true) archiveManualProgress(e.id);
     if (isManual && findTimer(e.id)) removeTimerEverywhere(e.id);
     const t = state.tasks.find(x => x.id === e.id); if (t) Object.assign(t, data);
   }
@@ -1364,7 +1607,7 @@ function deleteTaskById(id) {
     if (state.logs[d] && state.logs[d][id]) { delete state.logs[d][id]; if (!Object.keys(state.logs[d]).length) delete state.logs[d]; }
   }
   if (findTimer(id)) { removeTimerEverywhere(id); $('#focus').classList.remove('show'); }
-  if (state.manual && state.manual.taskId === id) state.manual = null;
+  if (findManual(id)) removeManualEverywhere(id);
   if (state.ringing && state.ringing.taskId === id) stopRing(true);
   save();
   return true;
@@ -1887,7 +2130,10 @@ document.addEventListener('click', e => {
     case 'toggle': toggleDone(id); break;
     case 'start': startTimer(id, {}); break;
     case 'startManual': startManual(id); break;
-    case 'stopManual': stopManual(id); break;
+    case 'pauseManual': pauseManual(id); break;
+    case 'resumeManual': resumeManual(id); break;
+    case 'manualPause': pauseManual(id); break;
+    case 'manualFinish': finishManual(id); break;
     case 'modePick': if (editState) { editState.mode = el.dataset.v; rerenderSheet(editorHTML()); } break;
     case 'edit': openEditor(id); break;
     case 'add': openEditor(null); break;
@@ -1901,7 +2147,17 @@ document.addEventListener('click', e => {
     case 'dayPick': if (editState) { const d = +el.dataset.v; if (editState.days.includes(d)) editState.days = editState.days.filter(x => x !== d); else editState.days.push(d); rerenderSheet(editorHTML()); } break;
     case 'durPick': if (editState) { editState.dur = +el.dataset.v; rerenderSheet(editorHTML()); } break;
     case 'remindPick': if (editState) { editState.remind = +el.dataset.v; rerenderSheet(editorHTML()); } break;
-    case 'repeatPick': if (editState) { const v = el.dataset.v; if (v === 'daily') editState.days = [0, 1, 2, 3, 4, 5, 6]; else if (v === 'work') editState.days = [1, 2, 3, 4, 5]; else if (editState.days.length === 7 || editState.days.length === 5) editState.days = [1, 3, 5]; rerenderSheet(editorHTML()); } break;
+    case 'repeatPick': if (editState) {
+      const v = el.dataset.v;
+      if (v === 'once') { editState.date = state.date; editState.days = []; }
+      else {
+        editState.date = null;
+        if (v === 'daily') editState.days = [0, 1, 2, 3, 4, 5, 6];
+        else if (v === 'work') editState.days = [1, 2, 3, 4, 5];
+        else if (editState.days.length === 7 || editState.days.length === 5 || !editState.days.length) editState.days = [1, 3, 5];
+      }
+      rerenderSheet(editorHTML());
+    } break;
     case 'openFocus': case 'runbar': openFocus(id); break;
     case 'openManualFocus': openManualFocus(id); break;
     case 'focusMin': $('#focus').classList.remove('show'); break;
@@ -1911,7 +2167,7 @@ document.addEventListener('click', e => {
     case 'exportData': exportData(); break;
     case 'importBackup': $('#backupFile').click(); break;
     case 'clearLogs': twoStep('clearLogs', () => { state.logs = {}; save(); render(); toast('打卡记录已清空'); }, '再点一次将清空所有历史打卡记录'); break;
-    case 'clearAll': twoStep('clearAll', () => { try { localStorage.removeItem(KEY); } catch (e) { } state = defaultState(); state.timer = null; state.manual = null; state.pausedTimers = []; focusTimerId = null; focusManualId = null; focusMode = null; stopRing(true); save(); $('#focus').classList.remove('show'); render(); updateKeepAlive(); render(); toast('已清空全部数据'); }, '再点一次将删除全部任务与记录'); break;
+    case 'clearAll': twoStep('clearAll', () => { try { localStorage.removeItem(KEY); } catch (e) { } state = defaultState(); state.timer = null; state.manual = null; state.pausedTimers = []; state.pausedManuals = []; focusTimerId = null; focusManualId = null; focusMode = null; stopRing(true); save(); $('#focus').classList.remove('show'); render(); updateKeepAlive(); render(); toast('已清空全部数据'); }, '再点一次将删除全部任务与记录'); break;
     case 'tpl': downloadCSVTemplate(); break;
     case 'impFile': $('#excelFile').click(); break;
     case 'impSheet': if (impState) { impState.si = +el.dataset.i; prepareSheet(); rerenderSheet(importPreviewHTML()); } break;
@@ -2045,4 +2301,3 @@ if (state.ringing && Date.now() - (state.ringing.at || 0) < 15 * 60000) {
 </script>
 </body>
 </html>
-<!-- （注：内容由AI生成） -->
